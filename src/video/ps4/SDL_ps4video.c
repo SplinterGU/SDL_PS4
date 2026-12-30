@@ -41,6 +41,7 @@
 #include "SDL_ps4video.h"
 #include "SDL_ps4opengles.h"
 #include "SDL_ps4piglet.h"
+#include "SDL_ps4input.h"
 
 /* Only one window supported */
 static SDL_Window *ps4_window = NULL;
@@ -213,12 +214,10 @@ PS4_VideoInit(_THIS) {
     display.driverdata = NULL;
     SDL_AddVideoDisplay(&display, SDL_FALSE);
 
+    PS4_InitInput();
+
     // TODO
     /*
-    // init keyboard
-    PS4_InitKeyboard();
-    // init mouse
-    PS4_InitMouse();
     // init software keyboard
     PS4_InitSwkb();
     */
@@ -230,12 +229,10 @@ void
 PS4_VideoQuit(_THIS) {
     SDL_Log("PS4_VideoQuit\n");
 
+    PS4_QuitInput();
+
     // TODO
     /*
-    // exit keyboard
-    PS4_QuitKeyboard();
-    // exit mouse
-    PS4_QuitMouse();
     // exit software keyboard
     PS4_QuitSwkb();
     */
@@ -407,13 +404,10 @@ PS4_SetWindowGrab(_THIS, SDL_Window *window, SDL_bool grabbed) {
 void
 PS4_PumpEvents(_THIS) {
 
+    PS4_PollInput();
+
     // TODO
     /*
-    // we don't want other inputs overlapping with software keyboard
-    if(!SDL_IsTextInputActive()) {
-        PS4_PollKeyboard();
-        PS4_PollMouse();
-    }
     PS4_PollSwkb();
     */
 }

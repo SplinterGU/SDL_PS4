@@ -2414,7 +2414,7 @@ elseif (PS4)
   list(APPEND EXTRA_LIBS
           SDL2
           SceSystemService SceSysUtil SceSysmodule
-          SceUserService SceAudioOut ScePad ScePigletv2VSH
+          SceUserService SceAudioOut ScePad SceKeyboard SceMouse ScePigletv2VSH
           )
   CheckPTHREAD()
   CheckLibSampleRate()

@@ -29,6 +29,7 @@
 #include "../SDL_sysjoystick.h"
 #include "SDL_events.h"
 #include "SDL_error.h"
+#include "SDL_timer.h"
 
 #define ORBIS_USER_SERVICE_USER_ID_INVALID 0xFFFFFFFF
 #define ORBIS_PAD_ERROR_ALREADY_OPENED 0x80920004
@@ -44,11 +45,41 @@
 
 extern void PS4_LoadModules();
 
-/* Current pad state */
-static OrbisPadData pads[ORBIS_USER_SERVICE_MAX_LOGIN_USERS];
-static int pads_handles[ORBIS_USER_SERVICE_MAX_LOGIN_USERS]; // index: sdl joy number, entry: sce pad handle
+/* Un hueco por mando que la consola puede tener. "instance" es el identificador de SDL: nuevo en cada conexion y fijo
+   hasta que ese mando se desconecta, para que quitar un mando no cambie el de los demas. */
+typedef struct {
+    int used;
+    int32_t user;               /* usuario de la consola al que pertenece */
+    int handle;                 /* acceso scePad; se conserva mientras el usuario siga activo */
+    SDL_JoystickID instance;    /* -1: sin mando conectado */
+    SDL_bool sensors;
+    unsigned int buttons;
+    unsigned char axes[6];
+} PS4_Pad;
 
-static int SDL_numjoysticks = 0;
+static PS4_Pad pads[ORBIS_USER_SERVICE_MAX_LOGIN_USERS];
+static int SDL_numjoysticks = 0;     /* mandos conectados */
+
+static PS4_Pad *PS4_PadByInstance(SDL_JoystickID instance) {
+    int i;
+    for (i = 0; i < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; i++) {
+        if (pads[i].used && instance >= 0 && pads[i].instance == instance) {
+            return &pads[i];
+        }
+    }
+    return NULL;
+}
+
+/* mando conectado numero "device_index" de la lista de SDL */
+static PS4_Pad *PS4_PadByIndex(int device_index) {
+    int i;
+    for (i = 0; i < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; i++) {
+        if (pads[i].used && pads[i].instance >= 0 && device_index-- == 0) {
+            return &pads[i];
+        }
+    }
+    return NULL;
+}
 
 // "Sony DualShock 4 V2" buttons layout
 static const unsigned int button_map[] = {
@@ -105,37 +136,78 @@ static int calc_bezier_y(float t) {
 }
 
 void PS4_JoystickDetect() {
-    uint32_t ret, i;
-    int pad_handle;
+    static Uint32 next = 0;
     OrbisUserServiceLoginUserIdList users;
-    SDL_numjoysticks = 0;
+    OrbisPadData data;
+    int i, j;
+    const Uint32 now = SDL_GetTicks();
 
-    ret = sceUserServiceGetLoginUserIdList(&users);
-    if (ret != 0) {
-        SDL_Log("PS4_JoystickDetect: sceUserServiceGetLoginUserIdList failed (0x%08x)\n", ret);
+    if (next && !SDL_TICKS_PASSED(now, next)) {
+        return;
+    }
+    next = now + 500;
+
+    if (sceUserServiceGetLoginUserIdList(&users) != 0) {
         return;
     }
 
+    /* un hueco por usuario activo */
     for (i = 0; i < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; i++) {
+        int free_slot = -1, found = 0;
         if (users.userId[i] == ORBIS_USER_SERVICE_USER_ID_INVALID) {
             continue;
         }
+        for (j = 0; j < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; j++) {
+            if (pads[j].used && pads[j].user == users.userId[i]) {
+                found = 1;
+            } else if (!pads[j].used && free_slot < 0) {
+                free_slot = j;
+            }
+        }
+        if (!found && free_slot >= 0) {
+            int handle = scePadGetHandle(users.userId[i], 0, 0);
+            if (handle < 0) {
+                handle = scePadOpen(users.userId[i], 0, 0, NULL);
+            }
+            if (handle >= 0) {
+                SDL_zero(pads[free_slot]);
+                pads[free_slot].used = 1;
+                pads[free_slot].user = users.userId[i];
+                pads[free_slot].handle = handle;
+                pads[free_slot].instance = -1;
+            }
+        }
+    }
 
-        pad_handle = scePadOpen(users.userId[i], 0, 0, NULL);
-        if (pad_handle == ORBIS_PAD_ERROR_DEVICE_NOT_CONNECTED) {
-            //SDL_Log("PS4_JoystickDetect: scePadOpen(%i) == ORBIS_PAD_ERROR_DEVICE_NOT_CONNECTED\n", i);
+    /* conexiones y desconexiones */
+    for (i = 0; i < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; i++) {
+        PS4_Pad *p = &pads[i];
+        int logged = 0, connected;
+
+        if (!p->used) {
             continue;
         }
-        if (pad_handle == ORBIS_PAD_ERROR_ALREADY_OPENED) {
-            //SDL_Log("PS4_JoystickDetect: scePadOpen(%i) == ORBIS_PAD_ERROR_ALREADY_OPENED\n", i);
+        for (j = 0; j < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; j++) {
+            logged |= (users.userId[j] == p->user);
+        }
+        connected = logged && scePadReadState(p->handle, &data) == 0 && data.connected;
+
+        if (connected && p->instance < 0) {
+            p->instance = SDL_GetNextJoystickInstanceID();
+            p->sensors = SDL_FALSE;
             SDL_numjoysticks++;
-            continue;
+            SDL_PrivateJoystickAdded(p->instance);
+        } else if (!connected && p->instance >= 0) {
+            const SDL_JoystickID instance = p->instance;
+            p->instance = -1;
+            p->sensors = SDL_FALSE;
+            SDL_numjoysticks--;
+            SDL_PrivateJoystickRemoved(instance);
         }
-
-        pads_handles[i] = pad_handle;
-        SDL_numjoysticks++;
-        SDL_Log("PS4_JoystickDetect: new joystick detected (%i) (joysticks count: %i)\n",
-                i, SDL_numjoysticks);
+        if (!logged) {
+            scePadClose(p->handle);
+            p->used = 0;
+        }
     }
 }
 
@@ -165,7 +237,7 @@ int PS4_JoystickInit(void) {
 
     PS4_JoystickDetect();
 
-    return SDL_numjoysticks;
+    return 0;
 }
 
 int PS4_JoystickGetCount() {
@@ -174,16 +246,13 @@ int PS4_JoystickGetCount() {
 
 /* Function to perform the mapping from device index to the instance id for this index */
 SDL_JoystickID PS4_JoystickGetDeviceInstanceID(int device_index) {
-    return device_index;
+    PS4_Pad *p = PS4_PadByIndex(device_index);
+    return p ? p->instance : -1;
 }
 
 /* Function to get the device-dependent name of a joystick */
 const char *PS4_JoystickGetDeviceName(int index) {
-    if (index > ORBIS_USER_SERVICE_MAX_LOGIN_USERS) {
-        return NULL;
-    } else {
-        return "Sony DualShock 4 V2";
-    }
+    return "Sony DualShock 4 V2";
 }
 
 static int
@@ -201,10 +270,24 @@ PS4_JoystickSetDevicePlayerIndex(int device_index, int player_index) {
    It returns 0, or -1 if there is an error.
  */
 int PS4_JoystickOpen(SDL_Joystick *joystick, int device_index) {
+    PS4_Pad *p = PS4_PadByIndex(device_index);
+
+    if (!p) {
+        return SDL_SetError("PS4_JoystickOpen: invalid device index: %i\n", device_index);
+    }
+
     joystick->nbuttons = SDL_arraysize(button_map);
     joystick->naxes = 6;
     joystick->nhats = 1;
-    joystick->instance_id = device_index;
+    joystick->instance_id = p->instance;
+
+    /* estado de partida: palancas al centro, gatillos sueltos */
+    p->buttons = 0;
+    p->axes[0] = p->axes[1] = p->axes[2] = p->axes[3] = 128;
+    p->axes[4] = p->axes[5] = 0;
+
+    SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO, 250.0f);
+    SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL, 250.0f);
 
     return 0;
 }
@@ -216,108 +299,65 @@ int PS4_JoystickOpen(SDL_Joystick *joystick, int device_index) {
  */
 static void PS4_JoystickUpdate(SDL_Joystick *joystick) {
     int i;
-    unsigned int buttons;
-    unsigned int changed;
+    unsigned int buttons, changed;
     unsigned char hat = 0;
-    unsigned char lx, ly, rx, ry, l2, r2;
-    static unsigned int old_buttons[] = {0, 0, 0, 0};
-    static unsigned char old_lx[] = {0, 0, 0, 0};
-    static unsigned char old_ly[] = {0, 0, 0, 0};
-    static unsigned char old_rx[] = {0, 0, 0, 0};
-    static unsigned char old_ry[] = {0, 0, 0, 0};
-    static unsigned char old_lt[] = {0, 0, 0, 0};
-    static unsigned char old_rt[] = {0, 0, 0, 0};
+    unsigned char axes[6];
     OrbisPadData pad;
+    PS4_Pad *p = PS4_PadByInstance(SDL_JoystickInstanceID(joystick));
 
-    int index = (int) SDL_JoystickInstanceID(joystick);
-    if (index > ORBIS_USER_SERVICE_MAX_LOGIN_USERS) {
-        SDL_Log("PS4_JoystickUpdate: invalid joystick index: %i\n", index);
+    if (!p || scePadReadState(p->handle, &pad) != 0 || !pad.connected) {
         return;
     }
 
-    if (pads_handles[index] < 1) {
-        SDL_Log("PS4_JoystickUpdate: invalid pad handle: %i\n", index);
-        return;
+    if (p->sensors) {
+        /* La cabecera de OpenOrbis tiene cruzados los nombres: "vel" es la aceleracion (en G; en reposo, modulo 1) y
+           "acell" la velocidad angular (rad/s). Los ejes del DualShock 4 son los de SDL. */
+        float accel[3] = { pad.vel.x * SDL_STANDARD_GRAVITY, pad.vel.y * SDL_STANDARD_GRAVITY, pad.vel.z * SDL_STANDARD_GRAVITY };
+        float gyro[3] = { pad.acell.x, pad.acell.y, pad.acell.z };
+        SDL_PrivateJoystickSensor(joystick, SDL_SENSOR_ACCEL, accel, 3);
+        SDL_PrivateJoystickSensor(joystick, SDL_SENSOR_GYRO, gyro, 3);
     }
 
-    pad = pads[index];
-    scePadReadState(pads_handles[index], &pad);
+    axes[ORBIS_PAD_AXIS_LX] = pad.leftStick.x;
+    axes[ORBIS_PAD_AXIS_LY] = pad.leftStick.y;
+    axes[ORBIS_PAD_AXIS_RX] = pad.rightStick.x;
+    axes[ORBIS_PAD_AXIS_RY] = pad.rightStick.y;
+    axes[ORBIS_PAD_AXIS_L2] = pad.analogButtons.l2;
+    axes[ORBIS_PAD_AXIS_R2] = pad.analogButtons.r2;
+    for (i = 0; i < 6; i++) {
+        if (p->axes[i] != axes[i]) {
+            SDL_PrivateJoystickAxis(joystick, i, analog_map[axes[i]]);
+            p->axes[i] = axes[i];
+        }
+    }
 
     buttons = pad.buttons;
-
-    lx = pad.leftStick.x;
-    ly = pad.leftStick.y;
-    rx = pad.rightStick.x;
-    ry = pad.rightStick.y;
-    l2 = pad.analogButtons.l2;
-    r2 = pad.analogButtons.r2;
-
-    // Axes
-    if (old_lx[index] != lx) {
-        SDL_PrivateJoystickAxis(joystick, ORBIS_PAD_AXIS_LX, analog_map[lx]);
-        old_lx[index] = lx;
-    }
-    if (old_ly[index] != ly) {
-        SDL_PrivateJoystickAxis(joystick, ORBIS_PAD_AXIS_LY, analog_map[ly]);
-        old_ly[index] = ly;
-    }
-    if (old_rx[index] != rx) {
-        SDL_PrivateJoystickAxis(joystick, ORBIS_PAD_AXIS_RX, analog_map[rx]);
-        old_rx[index] = rx;
-    }
-    if (old_ry[index] != ry) {
-        SDL_PrivateJoystickAxis(joystick, ORBIS_PAD_AXIS_RY, analog_map[ry]);
-        old_ry[index] = ry;
-    }
-    if (old_lt[index] != l2) {
-        SDL_PrivateJoystickAxis(joystick, ORBIS_PAD_AXIS_L2, analog_map[l2]);
-        old_lt[index] = l2;
-    }
-    if (old_rt[index] != r2) {
-        SDL_PrivateJoystickAxis(joystick, ORBIS_PAD_AXIS_R2, analog_map[r2]);
-        old_rt[index] = r2;
-    }
-
-    // Buttons
-    changed = old_buttons[index] ^ buttons;
-    old_buttons[index] = buttons;
+    changed = p->buttons ^ buttons;
+    p->buttons = buttons;
 
     if (changed) {
         for (i = 0; i < SDL_arraysize(button_map); i++) {
             if (changed & button_map[i]) {
-                SDL_PrivateJoystickButton(
-                        joystick, i, (buttons & button_map[i]) ? SDL_PRESSED : SDL_RELEASED);
-                // handle hat
-                if (i == 11 && (buttons & button_map[i])) {
-                    hat |= SDL_HAT_UP;
-                } else if (i == 12 && (buttons & button_map[i])) {
-                    hat |= SDL_HAT_DOWN;
-                } else if (i == 13 && (buttons & button_map[i])) {
-                    hat |= SDL_HAT_LEFT;
-                } else if (i == 14 && (buttons & button_map[i])) {
-                    hat |= SDL_HAT_RIGHT;
-                }
+                SDL_PrivateJoystickButton(joystick, i, (buttons & button_map[i]) ? SDL_PRESSED : SDL_RELEASED);
             }
         }
-        // send hat events now
+        /* la cruceta segun todo lo pulsado, no solo lo que acaba de cambiar */
+        if (buttons & ORBIS_PAD_BUTTON_UP) hat |= SDL_HAT_UP;
+        if (buttons & ORBIS_PAD_BUTTON_DOWN) hat |= SDL_HAT_DOWN;
+        if (buttons & ORBIS_PAD_BUTTON_LEFT) hat |= SDL_HAT_LEFT;
+        if (buttons & ORBIS_PAD_BUTTON_RIGHT) hat |= SDL_HAT_RIGHT;
         SDL_PrivateJoystickHat(joystick, 0, hat);
     }
 }
 
 /* Function to close a joystick after use */
 void PS4_JoystickClose(SDL_Joystick *joystick) {
-    int index = (int) SDL_JoystickInstanceID(joystick);
-    if (index > ORBIS_USER_SERVICE_MAX_LOGIN_USERS) {
-        SDL_Log("PS4_JoystickClose: invalid joystick index: %i\n", index);
-        return;
-    }
+    PS4_Pad *p = PS4_PadByInstance(SDL_JoystickInstanceID(joystick));
 
-    if (pads_handles[index] < 1) {
-        SDL_Log("PS4_JoystickClose: invalid pad handle: 0x%08x\n", index);
-        return;
+    /* el acceso scePad se conserva: el mismo usuario puede volver a conectar */
+    if (p) {
+        p->sensors = SDL_FALSE;
     }
-
-    scePadClose(pads_handles[index]);
 }
 
 /* Function to perform any system-specific joystick related cleanup */
@@ -335,13 +375,13 @@ SDL_JoystickGUID PS4_JoystickGetDeviceGUID(int device_index) {
 
 static int
 PS4_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble) {
-    int index = (int) SDL_JoystickInstanceID(joystick);
-    if (index > ORBIS_USER_SERVICE_MAX_LOGIN_USERS) {
-        return SDL_SetError("PS4_JoystickRumble: invalid joystick index: %i\n", index);
-    }
-
+    PS4_Pad *p = PS4_PadByInstance(SDL_JoystickInstanceID(joystick));
     OrbisPadVibeParam param = {high_frequency_rumble / 256, low_frequency_rumble / 256};
-    scePadSetVibration(pads_handles[index], &param);
+
+    if (!p) {
+        return SDL_SetError("PS4_JoystickRumble: joystick disconnected\n");
+    }
+    scePadSetVibration(p->handle, &param);
 
     return 0;
 }
@@ -360,13 +400,13 @@ PS4_JoystickGetCapabilities(SDL_Joystick *joystick) {
 
 static int
 PS4_JoystickSetLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 blue) {
-    int index = (int) SDL_JoystickInstanceID(joystick);
-    if (index > ORBIS_USER_SERVICE_MAX_LOGIN_USERS) {
-        return SDL_SetError("PS4_JoystickSetLED: invalid joystick index: %i\n", index);
-    }
-
+    PS4_Pad *p = PS4_PadByInstance(SDL_JoystickInstanceID(joystick));
     OrbisPadColor color = {red, green, blue, 255};
-    scePadSetLightBar(pads_handles[index], &color);
+
+    if (!p) {
+        return SDL_SetError("PS4_JoystickSetLED: joystick disconnected\n");
+    }
+    scePadSetLightBar(p->handle, &color);
 
     return 0;
 }
@@ -378,7 +418,14 @@ PS4_JoystickSendEffect(SDL_Joystick *joystick, const void *data, int size) {
 
 static int
 PS4_JoystickSetSensorsEnabled(SDL_Joystick *joystick, SDL_bool enabled) {
-    return SDL_Unsupported();
+    PS4_Pad *p = PS4_PadByInstance(SDL_JoystickInstanceID(joystick));
+
+    if (!p) {
+        return SDL_SetError("PS4_JoystickSetSensorsEnabled: joystick disconnected\n");
+    }
+    ((void (*)(int, int)) scePadSetMotionSensorState)(p->handle, enabled);
+    p->sensors = enabled;
+    return 0;
 }
 
 static SDL_bool
